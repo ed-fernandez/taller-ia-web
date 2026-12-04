@@ -6,7 +6,7 @@ import { createBackend, PinError, NetError } from './backend.js';
 import { VoiceRecorder, Camera, processImage, videoInfo, fixWebmDuration, canRecord, canCamera } from './media.js';
 import { trocear } from './voz.js';
 
-const VERSION = '1.4.1';
+const VERSION = '1.5.0';
 const CFG = window.TALLER_CONFIG || {};
 const QS = new URLSearchParams(location.search);
 const DEMO = !!CFG.demo || QS.has('demo');
@@ -68,6 +68,7 @@ function kindOf(name, mime) {
 const S = {
   queue: '', pin: '', cases: [], current: null, voice: true, notify: false, hidden: {}, resent: {},
   messages: [], outbox: [], tray: [], extraText: '', media: new Map(), watch: {}, flight: {}, mode: 'voice',
+  encuesta: null,                                                     // { activa, ultima_opinion, novedades[] } que manda la cola
 };
 const fresh = new Set();
 const api = createBackend({ demo: DEMO, url: () => S.queue, pin: () => S.pin });
@@ -832,7 +833,10 @@ async function refresh() {
     if (dx.length) announce(c, dx[dx.length - 1]);
   } catch (e) {
     if (e instanceof PinError) lock('El PIN ha cambiado. Escríbelo otra vez.');
-  } finally { refreshing = false; }
+  } finally {
+    refreshing = false;
+    setTimeout(maybeAsk, 1200);                                 // opinión semanal: solo si no molesta (ver canAsk)
+  }
 }
 async function refreshOthers() {
   for (const id of Object.keys(S.flight)) {
@@ -869,6 +873,7 @@ async function syncCases() {
   try {
     const d = await api.casos(), first = !synced, now = Date.now(), ready_ = [];
     synced = true;
+    if (d.encuesta) S.encuesta = d.encuesta;                     // cola v5; con la v4 se queda en null y no se pregunta
     let changed = false, hid = false;
     for (const r of d.casos || []) {
       const t = Date.parse(r.ts) || 0, rt = Date.parse(r.respondido_ts) || 0, busy = r.estado === 'pendiente' || r.estado === 'procesando';
@@ -1066,6 +1071,166 @@ function recCancel() {
   rec.cancel(); rec = null; recState = 'idle';
   recReset(); refreshHint();
   toast('Nota de voz descartada');
+}
+
+// ------------------------------------------------------------------ opinión semanal y backlog de mejoras
+// Una vez por semana, y solo si esa semana ha usado la app, se le pregunta a Manolo qué tal le va. Un toque
+// basta (Bien · Regular · Mal) y, si quiere contar algo, se le pide una nota de voz: es lo que menos le cuesta
+// con las manos sucias. La opinión va a la hoja Mejoras de la cola, nunca a la cola de diagnóstico, así que no
+// se diagnostica como una avería ni despierta a Skynet. Nada de ventanas modales, sonido, push ni voz.
+const SEMANA = 7 * 86400000, APLAZO = 3 * 86400000, DOS_SEMANAS = 14 * 86400000;
+const encGet = () => Object.assign({ preg: 0, env: 0, ign: 0, aplaz: 0, vistas: [] }, ls.get('enc', {}));
+const encSet = (o) => ls.set('enc', Object.assign(encGet(), o));
+let askKind = null;                                                 // 'encuesta' | 'novedad' | null
+
+function askShow(msg, acts, onClose) {
+  $('askMsg').textContent = msg;
+  $('askActs').replaceChildren(...(acts || []));
+  $('ask').hidden = false;
+  $('askX').onclick = () => { askHide(); if (onClose) onClose(); };
+}
+function askHide() { askKind = null; $('ask').hidden = true; $('askActs').replaceChildren(); }
+const askBtn = (label, onclick, quiet) => h('button', { class: 'btn' + (quiet ? ' btn-quiet' : ''), type: 'button', onclick }, label);
+
+// ¿Se puede preguntar ahora? Todas las condiciones de la especificación, y ninguna interrumpe el trabajo.
+function canAsk() {
+  const e = encGet(), now = Date.now(), c = cur();
+  if (DEMO && !QS.has('demo')) return false;
+  if (!S.encuesta || !S.encuesta.activa) return false;              // interruptor en Config, apagado de serie
+  if (askKind || !$('ask').hidden || !$('news').hidden || newsFor) return false;   // ya hay otro aviso
+  if (!$('net').hidden || !navigator.onLine) return false;
+  if (recState !== 'idle' || camOpen || capturing() || tts.cur) return false;
+  if (!$('sheetWrap').hidden || !$('lock').hidden) return false;
+  if (S.outbox.length || S.tray.length) return false;               // algo por enviar
+  if (S.cases.some((x) => x.last && x.last.busy)) return false;     // un trabajo en curso en cualquier coche
+  // Tiene que haber un diagnóstico terminado y visto aquí: no se pregunta al abrir la app en frío
+  if (!c || !S.messages.some((m) => m.respuesta)) return false;
+  const ultima = Math.max(e.env, Date.parse((S.encuesta && S.encuesta.ultima_opinion) || '') || 0);
+  if (now - ultima < SEMANA) return false;                          // ya opinó esta semana, aquí o en otro aparato
+  if (e.aplaz && now < e.aplaz) return false;
+  const cada = e.ign >= 2 ? DOS_SEMANAS : SEMANA;                   // si la ignora dos semanas, se pregunta la mitad
+  if (now - e.preg < cada) return false;
+  // Ha usado la app esta semana
+  return S.cases.some((x) => actOf(x) > now - SEMANA);
+}
+
+function maybeAsk() {
+  if (novedad()) return;                                            // primero lo que pidió él: cerrar el círculo
+  if (!canAsk()) return;
+  encSet({ preg: Date.now() });
+  askEncuesta();
+}
+
+function askEncuesta() {
+  askKind = 'encuesta';
+  askShow('¿Qué tal te va la app esta semana?', [
+    askBtn('Bien', () => mandaOpinion('bien')),
+    askBtn('Regular', () => mandaOpinion('regular')),
+    askBtn('Mal', () => mandaOpinion('mal')),
+  ], () => { const e = encGet(); encSet({ ign: e.ign + 1, aplaz: Date.now() + APLAZO }); });
+}
+
+// Tras la valoración: se le ofrece contarlo, con la voz por delante. Si dice que no, se cierra sin más.
+function askDetalle(sat) {
+  askKind = 'encuesta';
+  askShow('¿Algo que mejorarías? Cuéntamelo', [
+    askBtn('Hablar', () => { askHide(); openSugerir({ sat, voz: true, origen: 'semanal' }); }),
+    askBtn('Escribir', () => { askHide(); openSugerir({ sat, voz: false, origen: 'semanal' }); }, true),
+    askBtn('No, gracias', () => askHide(), true),
+  ]);
+}
+
+async function mandaOpinion(sat) {
+  encSet({ env: Date.now(), ign: 0, aplaz: 0 });
+  askDetalle(sat);
+  try { await api.opinion({ satisfaccion: sat, texto: '', files: [], origen: 'semanal', version_app: VERSION, dispositivo: navigator.userAgent.slice(0, 120) }); }
+  catch { /* se pierde esta valoración; no se molesta a Manolo con un error de esto */ }
+}
+
+// Novedad publicada que pidió él. Se dice una vez y se marca en la cola para no repetirla en otro aparato.
+function novedad() {
+  const nv = (S.encuesta && S.encuesta.novedades) || [];
+  if (!nv.length || askKind || !$('ask').hidden || !$('news').hidden || newsFor) return false;
+  const e = encGet(), n = nv.find((x) => !(e.vistas || []).includes(x.id));
+  if (!n) return false;
+  askKind = 'novedad';
+  encSet({ vistas: (e.vistas || []).concat(n.id).slice(-20) });
+  askShow('Novedad: ' + n.texto + ' — lo pediste tú', [askBtn('Vale', () => askHide())], () => {});
+  if (api.novedadVista) api.novedadVista(n.id).catch(() => {});
+  S.encuesta.novedades = nv.filter((x) => x.id !== n.id);
+  return true;
+}
+
+// ------------------------------------------------------------------ «Sugerir una mejora»: nota de voz o texto
+// Botón grande de grabar, igual de reconocible que el de las notas de voz, pero con su propia grabadora: no
+// toca la máquina de estados del micro de abajo ni se puede enviar por error a un diagnóstico.
+function openSugerir(opt) {
+  opt = opt || {};
+  let r = null, estado = 'idle', raf = 0, maxT = null, grabado = null, enviando = false;
+  const ta = h('textarea', { rows: 3, placeholder: 'Qué cambiarías…', 'aria-label': 'Qué cambiarías' });
+  const lbl = h('b', null, 'Pulsa y cuéntamelo');
+  const time = h('span', { class: 'sug-time' }, '');
+  const mic = h('button', { class: 'ptt sug-ptt', type: 'button', 'aria-label': 'Grabar una nota de voz con tu opinión' },
+    icon('mic', 'ic ptt-mic'), icon('stop', 'ic ptt-stop'));
+  const enviar = h('button', { class: 'btn btn-go', type: 'button' }, 'Enviar');
+  const box = h('div', null,
+    h('h2', null, 'Sugerir una mejora'),
+    h('p', { class: 'lead' }, 'Cuéntame qué cambiarías de la app. Lo más rápido es una nota de voz: pulsa el micro, háblame y vuelve a pulsar.'),
+    h('div', { class: 'sug-rec' }, mic, h('span', null, lbl, time)),
+    ta,
+    h('div', { class: 'sheet-actions' }, enviar));
+
+  const pinta = () => {
+    lbl.textContent = estado === 'on' ? 'Te escucho. Pulsa para parar' : grabado ? 'Nota de voz lista' : 'Pulsa y cuéntamelo';
+    time.textContent = estado === 'on' ? ' · ' + clock(r.elapsed() / 1000) : grabado ? ' · ' + fmtDur(grabado.dur) : '';
+    mic.classList.toggle('rec', estado === 'on');
+  };
+  const loop = () => { if (estado !== 'on') return; mic.style.setProperty('--lvl', r.level().toFixed(3)); pinta(); raf = requestAnimationFrame(loop); };
+  const paraLoop = () => { cancelAnimationFrame(raf); clearTimeout(maxT); mic.style.setProperty('--lvl', 0); };
+
+  async function parar() {
+    if (estado !== 'on') return;
+    estado = 'stopping'; paraLoop();
+    const out = await r.stop(); r = null; estado = 'idle';
+    if (out.ms < 800 || !out.blob.size) { toast('Demasiado corto. Pulsa, habla y vuelve a pulsar.'); pinta(); return; }
+    const ext = /mp4|aac/.test(out.mime) ? 'm4a' : /ogg/.test(out.mime) ? 'ogg' : 'webm';
+    grabado = { name: `opinion-${stamp()}.${ext}`, mime: out.mime, blob: out.blob, dur: out.ms / 1000 };
+    buzz(20); pinta();
+  }
+  async function arrancar() {
+    if (estado !== 'idle') return;
+    if (!canRecord()) { toast('Este navegador no deja grabar voz aquí. Escríbelo y listo.', { ms: 6000 }); return; }
+    tts.stop();
+    const rec2 = new VoiceRecorder();
+    estado = 'starting';
+    try { await rec2.start(); } catch (e) { estado = 'idle'; toast(micHelp(e), { ms: 10000 }); return; }
+    r = rec2; estado = 'on'; grabado = null;
+    maxT = setTimeout(parar, LIMIT.voiceS * 1000);
+    buzz(20); pinta(); loop();
+  }
+  mic.onclick = () => (estado === 'on' ? parar() : arrancar());
+
+  enviar.onclick = async () => {
+    if (enviando) return;
+    if (estado === 'on') await parar();
+    const texto = ta.value.trim();
+    if (!grabado && !texto && !opt.sat) { toast('Cuéntame algo, por voz o escrito.'); return; }
+    enviando = true; enviar.disabled = true; enviar.textContent = 'Enviando…';
+    try {
+      await api.opinion({ satisfaccion: opt.sat || '', texto, files: grabado ? [grabado] : [], origen: opt.origen || 'menu',
+        version_app: VERSION, dispositivo: navigator.userAgent.slice(0, 120) });
+      encSet({ env: Date.now(), ign: 0, aplaz: 0 });
+      closeSheet();
+      toast('Gracias, Manolo. Lo apunto.');
+    } catch (e) {
+      enviando = false; enviar.disabled = false; enviar.textContent = 'Enviar';
+      toast(e instanceof NetError ? 'Sin conexión. Inténtalo en un rato.' : 'No se ha podido enviar. Inténtalo otra vez.');
+    }
+  };
+
+  openSheet(box, () => { paraLoop(); if (r) { try { r.cancel(); } catch { /* nada */ } r = null; } });
+  pinta();
+  if (opt.voz) setTimeout(() => mic.click(), 250);
 }
 
 // ------------------------------------------------------------------ cámara integrada
@@ -1366,6 +1531,7 @@ function openMenu() {
   }, S.notify && Notification.permission === 'granted'));
   if (canInstall()) box.append(row('phone', 'Instalar en este dispositivo', 'Se abre con un toque, a pantalla completa', install));
   if (!DEMO && S.queue) box.append(row('share', 'Conectar otro móvil, tableta u ordenador', 'Manda un enlace de invitación', openInvite));
+  box.append(row('pen', 'Sugerir una mejora', 'Cuéntame qué cambiarías: por voz o escrito', () => openSugerir({ origen: 'menu' })));
   if (!DEMO) box.append(row('out', 'Cerrar sesión', 'Vuelve a pedir el PIN en este dispositivo', () => { S.pin = ''; ls.del('pin'); closeSheet(); clearTimeout(pollT); lock(); }));
   box.append(h('p', { class: 'about' }, `Taller IA web ${VERSION}` + (DEMO ? ', en modo demostración: nada sale de este dispositivo.' : '')));
   openSheet(box);

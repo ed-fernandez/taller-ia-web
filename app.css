@@ -80,6 +80,18 @@ p { margin: 0; }
 .news-dot { flex: none; width: 12px; height: 12px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(26, 127, 69, .25); }
 .news .btn { height: 44px; padding: 0 18px; background: var(--ink); color: #fff; }
 .news-x { flex: none; width: 44px; height: 44px; display: grid; place-items: center; border: 0; border-radius: 12px; background: none; color: var(--ink); }
+/* Opinión semanal: el mismo aviso amarillo, pero con varios botones que pueden pasar a una segunda línea */
+.news.ask { flex-wrap: wrap; }
+.news.ask #askMsg { flex: 1 1 100%; min-width: 0; }
+.ask-acts { flex: 1 1 auto; display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 2px; }
+.ask-acts .btn { height: 44px; padding: 0 16px; background: var(--ink); color: #fff; }
+.ask-acts .btn-quiet { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 2px rgba(23, 25, 28, .25); }
+@media (min-width: 560px) { .news.ask #askMsg { flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
+/* «Sugerir una mejora»: el micro grande y conocido, dentro de la hoja */
+.sug-rec { display: flex; align-items: center; gap: 14px; margin: 18px 0 6px; }
+.sug-rec .sug-ptt { --ptt: 84px; margin: 0; flex: none; }
+.sug-rec > span { font-size: 17px; line-height: 1.3; }
+.sug-time { opacity: .72; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* ------------------------------------------------------------ conversación */
 .chat { position: relative; flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 12px; padding: 16px max(12px, calc((100% - 760px) / 2)) 52px; outline: 0; }

@@ -45,6 +45,19 @@ function liveBackend(getUrl, getPin) {
     // Avisos push: sin `sub` devuelve la clave pública VAPID; con `sub` la guarda (o la quita con `baja`)
     suscribir(extra) { return call(json(Object.assign({ op: 'suscribir' }, extra || {})), 25000); },
     doc(id) { return call(json({ op: 'doc', id }), 180000); },
+    // Opinión de Manolo: va a la hoja Mejoras, NO a la cola de diagnóstico (no se diagnostica ni despierta Skynet)
+    async opinion({ satisfaccion, texto, files, origen, version_app, dispositivo }) {
+      const head = json({ op: 'opinion', satisfaccion: satisfaccion || '', texto: texto || '', origen: origen || 'menu', version_app, dispositivo });
+      const fl = files || [];
+      const parts = [head.slice(0, -1), ',"files":['];
+      for (let i = 0; i < fl.length; i++) {
+        const f = fl[i];
+        parts.push((i ? ',' : '') + '{"name":' + JSON.stringify(f.name) + ',"mime":' + JSON.stringify(f.mime) + ',"b64":"', await blobToB64(f.blob), '"}');
+      }
+      parts.push(']}');
+      return call(new Blob(parts, { type: 'text/plain;charset=utf-8' }), 120000);
+    },
+    novedadVista(id) { return call(json({ op: 'novedad_vista', id }), 25000); },
     async submit({ caso, vehiculo, texto, files }) {
       // El cuerpo se monta por trozos para no duplicar en memoria los adjuntos grandes
       const head = json({ op: 'submit', caso, vehiculo, texto });
@@ -244,7 +257,9 @@ function demoBackend() {
           resumen: String((last.respuesta && (last.respuesta.hipotesis_principal || last.respuesta.respuesta_voz)) || last.texto || '').slice(0, 120) });
       }
       save();
-      return { casos: out.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 100) };
+      const m = db.__mejoras || [];
+      return { casos: out.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 100),
+        encuesta: { activa: true, ultima_opinion: m.length ? m[m.length - 1].ts : '', novedades: [] } };
     },
     async submit({ caso, vehiculo, texto, files }) {
       const bytes = files.reduce((a, f) => a + f.blob.size, 0);
@@ -261,6 +276,14 @@ function demoBackend() {
       db.__push = extra.baja ? null : { endpoint: extra.sub.endpoint, casos: extra.casos || [] }; save();
       return extra.baja ? { ok: true, baja: true } : { ok: true, casos: (extra.casos || []).length };
     },
+    async opinion(o) {
+      await wait(200);
+      const id = 'M-demo-' + Math.random().toString(16).slice(2, 6);
+      (db.__mejoras = db.__mejoras || []).push({ id, ts: new Date().toISOString(), satisfaccion: o.satisfaccion || '', texto: o.texto || '', origen: o.origen || 'menu', files: (o.files || []).map((f) => f.name) });
+      save();
+      return { ok: true, id, ts: new Date().toISOString() };
+    },
+    async novedadVista(id) { await wait(80); return { ok: true, id }; },
     async doc(id) {
       await wait(900 / speed);
       const all = DEMO_ANSWERS.flatMap((a) => a.documentos);
